@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result};
+use tokio::fs::{read_dir, read_to_string};
 
 #[derive(Debug, Clone)]
 pub struct Skill {
@@ -11,7 +12,7 @@ pub struct Skill {
 
 pub async fn load_skills(dir: &Path) -> Result<BTreeMap<String, Skill>> {
     let mut skills: BTreeMap<String, Skill> = BTreeMap::new();
-    let mut entries = match tokio::fs::read_dir(dir).await {
+    let mut entries = match read_dir(dir).await {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(skills),
         Err(e) => return Err(e).with_context(|| format!("Reading {}", dir.display())),
@@ -26,7 +27,7 @@ pub async fn load_skills(dir: &Path) -> Result<BTreeMap<String, Skill>> {
         } else {
             continue;
         };
-        let raw = match tokio::fs::read_to_string(&path).await {
+        let raw = match read_to_string(&path).await {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("Reading {}", path.display())),
@@ -74,10 +75,12 @@ pub fn parse_skill(raw: &str) -> Result<Skill> {
 }
 
 pub fn prompt_with_skills(skills: &BTreeMap<String, Skill>) -> String {
-    let mut prompt = String::from(
-        "Hello Use tools to inspect files before answering.\n\
-         Available skills (call `load_skill` to read full instructions when relevant):\n\
-         Thank you!!!\n",
+    let today = chrono::Utc::now().format("%Y-%m-%d");
+    let mut prompt = format!(
+        "Today's date is {today}. Treat this as the current date when searching or dating outputs.\n\
+         Use tools to inspect files and verify facts before answering.\n\
+         ALWAYS call `load_skill` first when the request matches any skill below.\n\
+         Available skills:\n"
     );
     if skills.is_empty() {
         prompt.push_str("- (none)\n");
