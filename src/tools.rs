@@ -4,6 +4,7 @@ use reqwest::{Client, Url, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io::IsTerminal,
     net::IpAddr,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -34,18 +35,28 @@ pub fn build_tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "list_files",
-                "description": "List files in the current workspace.",
-                "parameters": { "type": "object", "properties": {} }
+                "description": "List files in the workspace (recursive by default; skips .git, target, node_modules, and .env files).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional relative subdirectory inside the workspace" },
+                        "recursive": { "type": "boolean", "description": "List recursively (default true)" }
+                    }
+                }
             }
         },
         {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a file inside the workspace.",
+                "description": "Read a file inside the workspace (optionally a 1-indexed line range; returns raw lines without prefixes).",
                 "parameters": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": {
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer", "description": "Optional 1-indexed start line (inclusive)" },
+                        "end_line": { "type": "integer", "description": "Optional 1-indexed end line (inclusive)" }
+                    },
                     "required": ["path"]
                 }
             }
@@ -78,6 +89,22 @@ pub fn build_tool_schemas() -> Value {
                         "new_text": { "type": "string", "description": "Replacement text" }
                     },
                     "required": ["path", "old_text", "new_text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_code",
+                "description": "Search text inside workspace files (skips .git, target, node_modules, .env files, large files, and binary files).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Text to search for" },
+                        "path": { "type": "string", "description": "Optional relative file or subdirectory inside the workspace" },
+                        "case_insensitive": { "type": "boolean", "description": "Case-insensitive search (default false)" }
+                    },
+                    "required": ["query"]
                 }
             }
         },
@@ -160,27 +187,40 @@ pub async fn execute_tool(
             Ok(skills.get(name).context("unknown skill")?.body.clone())
         }
         "list_files" => {
-            let mut rd = read_dir(workspace).await?;
-            let mut out = Vec::new();
-            while let Some(e) = rd.next_entry().await? {
-                out.push(e.file_name().to_string_lossy().into_owned());
-            }
-            out.sort();
-            Ok(out.join("\n"))
+            let rel = args["path"].as_str();
+            let recursive = args["recursive"].as_bool().unwrap_or(true);
+            list_files(workspace, rel, recursive).await
         }
         "read_file" => {
             let rel_path = args["path"].as_str().context("missing path")?;
-            let path = validate_and_resolve_write(workspace, rel_path).await?;
-            Ok(read_to_string(path).await?)
+            let start_line = args["start_line"]
+                .as_u64()
+                .map(|n| usize::try_from(n).context("invalid start_line"))
+                .transpose()?;
+            let end_line = args["end_line"]
+                .as_u64()
+                .map(|n| usize::try_from(n).context("invalid end_line"))
+                .transpose()?;
+            read_file_range(workspace, rel_path, start_line, end_line).await
         }
 
         "write_file" => {
             let rel = args["path"].as_str().context("missing path")?;
             let content = args["content"].as_str().context("missing content")?;
             let target = validate_and_resolve_write(workspace, rel).await?;
-            if !auto_yes && !confirm_action(&format!("Allow write_file to '{rel}'? [y/N]: ")).await?
-            {
-                return Ok("Write cancelled by user.".into());
+            if !auto_yes {
+                let preview = if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                    match read_to_string(&target).await {
+                        Ok(existing) => format_unified_diff(rel, &existing, content),
+                        Err(e) => format!("--- a/{rel}\n+++ b/{rel}\n(diff unavailable: {e})"),
+                    }
+                } else {
+                    format_new_file_preview(rel, content)
+                };
+                println!("\n{preview}");
+                if !confirm_action(&format!("Allow write_file to '{rel}'? [y/N]: ")).await? {
+                    return Ok("Write cancelled by user.".into());
+                }
             }
             if let Some(parent) = target.parent() {
                 create_dir_all(parent).await?;
@@ -194,6 +234,13 @@ pub async fn execute_tool(
             let old_text = args["old_text"].as_str().context("missing old_text")?;
             let new_text = args["new_text"].as_str().context("missing new_text")?;
             edit_file(workspace, rel, old_text, new_text, auto_yes).await
+        }
+
+        "search_code" => {
+            let query = args["query"].as_str().context("missing query")?;
+            let rel = args["path"].as_str();
+            let case_insensitive = args["case_insensitive"].as_bool().unwrap_or(false);
+            search_code(workspace, query, rel, case_insensitive).await
         }
 
         "run_command" => {
@@ -244,6 +291,43 @@ pub async fn execute_tool(
     }
 }
 
+const MAX_LIST_ENTRIES: usize = 200;
+const MAX_READ_CHARS: usize = 20_000;
+const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
+const MAX_SEARCH_MATCHES: usize = 50;
+const MAX_SEARCH_LINE_CHARS: usize = 240;
+const DIFF_CONTEXT_LINES: usize = 3;
+const MAX_DIFF_LINES: usize = 80;
+const MAX_NEW_FILE_PREVIEW_LINES: usize = 40;
+
+fn is_secret_path(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(name) => {
+            let s = name.to_string_lossy();
+            s == ".git" || s == ".env" || s.starts_with(".env.")
+        }
+        _ => false,
+    })
+}
+
+fn is_ignored_dir(name: &str) -> bool {
+    matches!(name, ".git" | "target" | "node_modules")
+}
+
+fn format_relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+async fn resolve_search_root(workspace: &Path, rel_opt: Option<&str>) -> Result<PathBuf> {
+    match rel_opt.map(str::trim) {
+        None | Some("") | Some(".") => Ok(tokio::fs::canonicalize(workspace).await?),
+        Some(rel) => validate_and_resolve_write(workspace, rel).await,
+    }
+}
+
 async fn validate_and_resolve_write(workspace: &Path, rel_path: &str) -> Result<PathBuf> {
     let path = Path::new(rel_path);
     if rel_path.is_empty() || path.is_absolute() {
@@ -256,6 +340,12 @@ async fn validate_and_resolve_write(workspace: &Path, rel_path: &str) -> Result<
         if matches!(component, Component::ParentDir) {
             return Err(anyhow::anyhow!("Path is outside workspace: {}", rel_path));
         }
+    }
+    if is_secret_path(path) {
+        return Err(anyhow::anyhow!(
+            "Access to protected path is blocked: {}",
+            rel_path
+        ));
     }
     let root = tokio::fs::canonicalize(workspace).await?;
     let mut existing = root.join(path);
@@ -275,7 +365,381 @@ async fn validate_and_resolve_write(workspace: &Path, rel_path: &str) -> Result<
     for part in suffix.into_iter().rev() {
         target.push(part);
     }
+    if let Ok(rel_target) = target.strip_prefix(&root) {
+        if is_secret_path(rel_target) {
+            return Err(anyhow::anyhow!(
+                "Access to protected path is blocked: {}",
+                rel_path
+            ));
+        }
+    }
     Ok(target)
+}
+
+async fn list_files(
+    workspace: &Path,
+    rel_opt: Option<&str>,
+    recursive: bool,
+) -> Result<String> {
+    let root = tokio::fs::canonicalize(workspace).await?;
+    let start = resolve_search_root(workspace, rel_opt).await?;
+    if !start.is_dir() {
+        return Err(anyhow::anyhow!(
+            "Path is not a directory: {}",
+            format_relative(&root, &start)
+        ));
+    }
+
+    let mut stack = vec![start];
+    let mut out = Vec::new();
+    let mut truncated = false;
+
+    'outer: while let Some(dir) = stack.pop() {
+        let mut rd = read_dir(&dir).await?;
+        let mut entries = Vec::new();
+        while let Some(e) = rd.next_entry().await? {
+            entries.push(e);
+        }
+        entries.sort_by_key(|e| e.file_name());
+
+        let mut subdirs = Vec::new();
+        for e in entries {
+            let name = e.file_name();
+            let name_str = name.to_string_lossy();
+            if is_secret_path(Path::new(name_str.as_ref())) {
+                continue;
+            }
+            let ft = e.file_type().await?;
+            if ft.is_dir() {
+                if is_ignored_dir(name_str.as_ref()) {
+                    continue;
+                }
+                if recursive {
+                    subdirs.push(e.path());
+                } else {
+                    out.push(format!("{}/", format_relative(&root, &e.path())));
+                    if out.len() >= MAX_LIST_ENTRIES {
+                        truncated = true;
+                        break 'outer;
+                    }
+                }
+            } else if ft.is_file() {
+                out.push(format_relative(&root, &e.path()));
+                if out.len() >= MAX_LIST_ENTRIES {
+                    truncated = true;
+                    break 'outer;
+                }
+            }
+        }
+        for d in subdirs.into_iter().rev() {
+            stack.push(d);
+        }
+    }
+
+    if out.is_empty() {
+        return Ok("(empty)".into());
+    }
+    out.sort();
+    if truncated {
+        out.push(format!(
+            "...[truncated at {MAX_LIST_ENTRIES} entries; pass a narrower path or recursive=false]"
+        ));
+    }
+    Ok(out.join("\n"))
+}
+
+async fn read_file_range(
+    workspace: &Path,
+    rel_path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String> {
+    let path = validate_and_resolve_write(workspace, rel_path).await?;
+    let content = read_to_string(path).await?;
+
+    if start_line.is_none() && end_line.is_none() {
+        if content.chars().count() <= MAX_READ_CHARS {
+            return Ok(content);
+        }
+        let head: String = content.chars().take(MAX_READ_CHARS).collect();
+        let total_lines = content.lines().count();
+        return Ok(format!(
+            "{head}\n...[truncated at {MAX_READ_CHARS} chars; file has {total_lines} lines — pass start_line and end_line]"
+        ));
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Ok("[empty file]".into());
+    }
+
+    let start = start_line.unwrap_or(1);
+    if start == 0 {
+        return Err(anyhow::anyhow!("start_line must be >= 1"));
+    }
+    if end_line == Some(0) {
+        return Err(anyhow::anyhow!("end_line must be >= 1"));
+    }
+    let end = end_line.unwrap_or(total);
+    if start > end {
+        return Err(anyhow::anyhow!(
+            "start_line ({start}) must be <= end_line ({end})"
+        ));
+    }
+    if start > total {
+        return Err(anyhow::anyhow!(
+            "start_line ({start}) exceeds total lines ({total})"
+        ));
+    }
+
+    let clamped_end = end.min(total);
+    let slice = lines[start - 1..clamped_end].join("\n");
+    if slice.chars().count() <= MAX_READ_CHARS {
+        Ok(format!("[lines {start}-{clamped_end} of {total}]\n{slice}"))
+    } else {
+        let head: String = slice.chars().take(MAX_READ_CHARS).collect();
+        Ok(format!(
+            "[lines {start}-{clamped_end} of {total}]\n{head}\n...[truncated at {MAX_READ_CHARS} chars; request a smaller line range]"
+        ))
+    }
+}
+
+async fn search_file_matches(
+    root: &Path,
+    path: &Path,
+    needle: &str,
+    case_insensitive: bool,
+    matches: &mut Vec<String>,
+) -> Result<bool> {
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    if !meta.file_type().is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+        return Ok(false);
+    }
+    let Ok(content) = read_to_string(path).await else {
+        return Ok(false);
+    };
+    let rel_display = format_relative(root, path);
+    for (idx, line) in content.lines().enumerate() {
+        let hit = if case_insensitive {
+            line.to_lowercase().contains(needle)
+        } else {
+            line.contains(needle)
+        };
+        if hit {
+            let shown = if line.chars().count() > MAX_SEARCH_LINE_CHARS {
+                let head: String = line.chars().take(MAX_SEARCH_LINE_CHARS).collect();
+                format!("{head}...")
+            } else {
+                line.to_string()
+            };
+            matches.push(format!("{rel_display}:{}: {shown}", idx + 1));
+            if matches.len() >= MAX_SEARCH_MATCHES {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn search_code(
+    workspace: &Path,
+    query: &str,
+    rel_opt: Option<&str>,
+    case_insensitive: bool,
+) -> Result<String> {
+    if query.is_empty() {
+        return Err(anyhow::anyhow!("query must not be empty"));
+    }
+    let root = tokio::fs::canonicalize(workspace).await?;
+    let start = resolve_search_root(workspace, rel_opt).await?;
+    let needle = if case_insensitive {
+        query.to_lowercase()
+    } else {
+        query.to_string()
+    };
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    if start.is_file() {
+        truncated =
+            search_file_matches(&root, &start, &needle, case_insensitive, &mut matches).await?;
+    } else if start.is_dir() {
+        let mut stack = vec![start];
+        'outer: while let Some(dir) = stack.pop() {
+            let mut rd = read_dir(&dir).await?;
+            let mut entries = Vec::new();
+            while let Some(e) = rd.next_entry().await? {
+                entries.push(e);
+            }
+            entries.sort_by_key(|e| e.file_name());
+
+            let mut subdirs = Vec::new();
+            for e in entries {
+                let name = e.file_name();
+                let name_str = name.to_string_lossy();
+                if is_secret_path(Path::new(name_str.as_ref())) {
+                    continue;
+                }
+                let ft = e.file_type().await?;
+                if ft.is_dir() {
+                    if !is_ignored_dir(name_str.as_ref()) {
+                        subdirs.push(e.path());
+                    }
+                } else if ft.is_file()
+                    && search_file_matches(
+                        &root,
+                        &e.path(),
+                        &needle,
+                        case_insensitive,
+                        &mut matches,
+                    )
+                    .await?
+                {
+                    truncated = true;
+                    break 'outer;
+                }
+            }
+            for d in subdirs.into_iter().rev() {
+                stack.push(d);
+            }
+        }
+    } else {
+        return Err(anyhow::anyhow!(
+            "Search path does not exist: {}",
+            format_relative(&root, &start)
+        ));
+    }
+
+    if matches.is_empty() {
+        return Ok("No matches found.".into());
+    }
+    if truncated {
+        matches.push(format!(
+            "...[truncated at {MAX_SEARCH_MATCHES} matches; refine query or path]"
+        ));
+    }
+    Ok(matches.join("\n"))
+}
+
+fn paint(code: &str, text: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_unified_diff(rel: &str, old_content: &str, new_content: &str) -> String {
+    let color = std::io::stdout().is_terminal();
+    let mut out = vec![
+        paint("1", &format!("--- a/{rel}"), color),
+        paint("1", &format!("+++ b/{rel}"), color),
+    ];
+
+    let old_lines: Vec<&str> = old_content.lines().collect();
+    let new_lines: Vec<&str> = new_content.lines().collect();
+
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    if prefix == old_lines.len() && prefix == new_lines.len() {
+        if old_content == new_content {
+            out.push("(no changes)".into());
+        } else {
+            out.push("(whitespace/trailing newline change)".into());
+        }
+        return out.join("\n");
+    }
+
+    let old_end = old_lines.len() - suffix;
+    let new_end = new_lines.len() - suffix;
+
+    let ctx_start = prefix.saturating_sub(DIFF_CONTEXT_LINES);
+    let old_ctx_end = (old_end + DIFF_CONTEXT_LINES).min(old_lines.len());
+    let new_ctx_end = (new_end + DIFF_CONTEXT_LINES).min(new_lines.len());
+
+    let old_hunk_len = old_ctx_end - ctx_start;
+    let new_hunk_len = new_ctx_end - ctx_start;
+    let old_hunk_start = if old_hunk_len == 0 {
+        ctx_start
+    } else {
+        ctx_start + 1
+    };
+    let new_hunk_start = if new_hunk_len == 0 {
+        ctx_start
+    } else {
+        ctx_start + 1
+    };
+    out.push(paint(
+        "36",
+        &format!("@@ -{old_hunk_start},{old_hunk_len} +{new_hunk_start},{new_hunk_len} @@"),
+        color,
+    ));
+
+    let mut body = Vec::new();
+    for (i, line) in old_lines.iter().enumerate().take(prefix).skip(ctx_start) {
+        body.push(paint("2", &format!(" {:>4}  {line}", i + 1), color));
+    }
+    for (i, line) in old_lines.iter().enumerate().take(old_end).skip(prefix) {
+        body.push(paint("31", &format!("-{:>4}  {line}", i + 1), color));
+    }
+    for (i, line) in new_lines.iter().enumerate().take(new_end).skip(prefix) {
+        body.push(paint("32", &format!("+{:>4}  {line}", i + 1), color));
+    }
+    for (offset, line) in old_lines
+        .iter()
+        .take(old_ctx_end)
+        .skip(old_end)
+        .enumerate()
+    {
+        body.push(paint(
+            "2",
+            &format!(" {:>4}  {line}", new_end + offset + 1),
+            color,
+        ));
+    }
+
+    if body.len() > MAX_DIFF_LINES {
+        let remaining = body.len() - MAX_DIFF_LINES;
+        out.extend(body.into_iter().take(MAX_DIFF_LINES));
+        out.push(paint("2", &format!("... ({remaining} more lines)"), color));
+    } else {
+        out.extend(body);
+    }
+
+    out.join("\n")
+}
+
+fn format_new_file_preview(rel: &str, content: &str) -> String {
+    let color = std::io::stdout().is_terminal();
+    let mut out = vec![
+        paint("1", "--- /dev/null", color),
+        paint("1", &format!("+++ b/{rel}"), color),
+    ];
+    let lines: Vec<&str> = content.lines().collect();
+    for (i, line) in lines.iter().enumerate().take(MAX_NEW_FILE_PREVIEW_LINES) {
+        out.push(paint("32", &format!("+{:>4}  {line}", i + 1), color));
+    }
+    if lines.len() > MAX_NEW_FILE_PREVIEW_LINES {
+        let remaining = lines.len() - MAX_NEW_FILE_PREVIEW_LINES;
+        out.push(paint("2", &format!("... ({remaining} more lines)"), color));
+    }
+    out.join("\n")
 }
 
 async fn edit_file(
@@ -287,6 +751,9 @@ async fn edit_file(
 ) -> Result<String> {
     if old_text.is_empty() {
         return Err(anyhow::anyhow!("old_text must not be empty"));
+    }
+    if old_text == new_text {
+        return Err(anyhow::anyhow!("old_text and new_text are identical"));
     }
     let target = validate_and_resolve_write(workspace, rel).await?;
     let current = read_to_string(&target).await?;
@@ -301,20 +768,14 @@ async fn edit_file(
         ));
     }
 
+    let updated = current.replacen(old_text, new_text, 1);
     if !auto_yes {
-        println!("\n--- edit preview: {rel} ---");
-        for line in old_text.lines() {
-            println!("- {line}");
-        }
-        for line in new_text.lines() {
-            println!("+ {line}");
-        }
+        println!("\n{}", format_unified_diff(rel, &current, &updated));
         if !confirm_action(&format!("Allow edit_file on '{rel}'? [y/N]: ")).await? {
             return Ok("Edit cancelled by user.".into());
         }
     }
 
-    let updated = current.replacen(old_text, new_text, 1);
     write(&target, updated).await?;
     Ok(format!(
         "Edited {rel} (replaced {} bytes with {} bytes)",
@@ -335,7 +796,7 @@ async fn confirm_action(prompt: &str) -> Result<bool> {
     Ok(ans == "y" || ans == "yes")
 }
 
-const SCRUBBED_ENV: &[&str] = &["OPENROUTER_KEY"];
+const SCRUBBED_ENV: &[&str] = &["OPENROUTER_KEY", "TAVILY_API_KEY"];
 const MAX_CMD_OUTPUT_CHARS: usize = 8_000;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
